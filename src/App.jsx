@@ -14,9 +14,9 @@ import FindMyFit from './components/FindMyFit';
 
 function App() {
   return (
-    <div>
+    <>
       <NavBar />
-      <main style={{ padding: '1.5rem' }}>
+      <main className="page">
         <Routes>
           <Route path="/" element={<HomePage />} />
           <Route path="/browse" element={<BrowsePage />} />
@@ -31,7 +31,7 @@ function App() {
           <Route path="/admin" element={<AdminDashboard />} />
         </Routes>
       </main>
-    </div>
+    </>
   );
 }
 
