@@ -1,227 +1,249 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { supabase } from '../supabaseClient';
 import SubjectInputs from './SubjectInputs';
-import { Compass, Search, ExternalLink, Building2, GraduationCap } from 'lucide-react';
+import { Compass, Send, RotateCcw, Building2, GraduationCap } from 'lucide-react';
 
 const PROVINCES = ['', 'Eastern Cape', 'Free State', 'Gauteng', 'KwaZulu-Natal', 'Limpopo', 'Mpumalanga', 'Northern Cape', 'North West', 'Western Cape'];
 const MATHS_VARIANTS = ['Mathematics', 'Mathematical Literacy', 'Technical Mathematics'];
+const STOP = new Set(['the', 'and', 'for', 'with', 'that', 'this', 'are', 'was', 'but', 'not', 'you', 'have', 'has', 'what', 'how', 'can', 'about', 'like', 'want', 'would', 'into', 'from', 'your', 'they', 'them', 'who', 'why', 'when', 'where', 'will', 'just', 'really', 'something', 'some', 'any', 'all', 'too', 'very', 'also', 'get', 'good', 'lot', 'more', 'much', 'been', 'does', 'did', 'dont', 'enjoy', 'interested', 'curious', 'good']);
+
+const GREETING = {
+  role: 'assistant',
+  content: "Hi! Tell me about yourself in your own words: what you enjoy, what you're curious about, what you're good at. I'll suggest courses from this site and we can talk it through. Please don't share personal details like your name or phone number.",
+};
 
 const inputStyle = { width: '100%', boxSizing: 'border-box', padding: '10px 12px', borderRadius: '8px', border: '2px solid #111111', color: '#111111', background: '#ffffff', fontSize: '15px' };
 const labelStyle = { display: 'block', fontSize: '14px', fontWeight: 700, marginBottom: '6px', color: '#111111' };
-const sectionStyle = { border: '2px solid #111111', borderTop: '6px solid #FFEE00', borderRadius: '14px', padding: '20px', marginBottom: '20px', maxWidth: '700px', margin: '0 auto 20px' };
+
+function words(text) {
+  return (text.toLowerCase().match(/[a-z]+/g) || []).filter((w) => w.length > 2 && !STOP.has(w));
+}
+
+function searchable(c) {
+  return [c.name, c.description, c.qualification_type, c.pathway_note, c.institution?.name, ...(c.career_tags || [])]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+}
+
+function passes(course, { province, aps, subjects }) {
+  if (province && course.institution?.province !== province) return false;
+
+  if (aps && course.minimum_aps !== null && course.minimum_aps !== undefined) {
+    if (Number(aps) < course.minimum_aps) return false;
+  }
+
+  if (subjects.length > 0 && course.subject_requirement && course.subject_requirement.length > 0) {
+    const meets = (req) => {
+      const s = subjects.find((x) => x.subjectName.toLowerCase() === req.subject_name.toLowerCase());
+      return s && s.percentage >= req.minimum_percentage;
+    };
+    const mathsReqs = course.subject_requirement.filter((r) => MATHS_VARIANTS.includes(r.subject_name));
+    const otherReqs = course.subject_requirement.filter((r) => !MATHS_VARIANTS.includes(r.subject_name));
+    if (!otherReqs.every(meets)) return false;
+    if (mathsReqs.length > 0 && !mathsReqs.some(meets)) return false;
+  }
+  return true;
+}
+
+function compact(c) {
+  return {
+    id: c.course_id,
+    n: c.name,
+    i: c.institution?.name || '',
+    q: c.qualification_type || '',
+    d: (c.description || '').slice(0, 140),
+    t: (c.career_tags || []).join(', ').slice(0, 80),
+  };
+}
+
+function CourseCard({ course }) {
+  return (
+    <div style={{ border: '2px solid #111111', borderRadius: '12px', padding: '12px 14px', marginTop: '8px', background: '#ffffff', textAlign: 'left' }}>
+      <Link to={'/course/' + course.course_id} style={{ textDecoration: 'none' }}>
+        <h3 style={{ margin: '0 0 4px 0', color: '#111111', fontSize: '16px' }}>{course.name}</h3>
+      </Link>
+      <p style={{ margin: 0, fontSize: '13px', color: '#555555', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+        <Building2 size={14} strokeWidth={2} /> {course.institution?.name}
+        <span>&middot;</span>
+        <GraduationCap size={14} strokeWidth={2} /> {course.qualification_type}
+      </p>
+    </div>
+  );
+}
 
 export default function FindMyFit() {
-  const [interests, setInterests] = useState('');
-  const [province, setProvince] = useState('');
-  const [apsScore, setApsScore] = useState('');
-  const [subjects, setSubjects] = useState([]);
-  const [searched, setSearched] = useState(false);
+  const [courses, setCourses] = useState([]);
+  const [loadError, setLoadError] = useState(false);
+  const [messages, setMessages] = useState([GREETING]);
+  const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
-  const [bestMatches, setBestMatches] = useState([]);
-  const [otherMatches, setOtherMatches] = useState([]);
+  const [province, setProvince] = useState('');
+  const [aps, setAps] = useState('');
+  const [subjects, setSubjects] = useState([]);
+  const endRef = useRef(null);
 
-  async function handleSearch(e) {
-    e.preventDefault();
-    setLoading(true);
-    setSearched(true);
-
-    const { data, error } = await supabase
+  useEffect(() => {
+    let alive = true;
+    supabase
       .from('course')
-      .select('*, institution(name, province), subject_requirement(subject_name, minimum_percentage)');
-
-    if (error) {
-      console.error('Error searching courses:', error);
-      setLoading(false);
-      return;
-    }
-
-    const keywords = interests.trim().toLowerCase().split(/\s+/).filter(Boolean);
-
-    const passingHardFilters = (data || []).filter((course) => {
-      if (province && course.institution?.province !== province) return false;
-
-      if (apsScore && course.minimum_aps !== null && course.minimum_aps !== undefined) {
-        if (Number(apsScore) < course.minimum_aps) return false;
-      }
-
-      if (subjects.length > 0 && course.subject_requirement && course.subject_requirement.length > 0) {
-        const mathsReqs = course.subject_requirement.filter((r) => MATHS_VARIANTS.includes(r.subject_name));
-        const otherReqs = course.subject_requirement.filter((r) => !MATHS_VARIANTS.includes(r.subject_name));
-
-        const meetsOthers = otherReqs.every((req) => {
-          const studentSubject = subjects.find((s) => s.subjectName.toLowerCase() === req.subject_name.toLowerCase());
-          return studentSubject && studentSubject.percentage >= req.minimum_percentage;
-        });
-        if (!meetsOthers) return false;
-
-        if (mathsReqs.length > 0) {
-          const meetsAnyMaths = mathsReqs.some((req) => {
-            const studentSubject = subjects.find((s) => s.subjectName.toLowerCase() === req.subject_name.toLowerCase());
-            return studentSubject && studentSubject.percentage >= req.minimum_percentage;
-          });
-          if (!meetsAnyMaths) return false;
-        }
-      }
-
-      return true;
-    });
-
-    function scoreCourse(course) {
-      if (keywords.length === 0) return 0;
-      const searchableText = [
-        course.name,
-        course.description,
-        course.qualification_type,
-        course.pathway_note,
-        course.institution?.name,
-        ...(course.career_tags || []),
-      ].filter(Boolean).join(' ').toLowerCase();
-
-      let score = 0;
-      keywords.forEach((kw) => {
-        if (searchableText.includes(kw)) score += 1;
+      .select('*, institution(name, province), subject_requirement(subject_name, minimum_percentage)')
+      .then(({ data, error }) => {
+        if (!alive) return;
+        if (error) setLoadError(true);
+        else setCourses(data || []);
       });
-      return score;
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (messages.length > 1 && endRef.current) endRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages, loading]);
+
+  const byId = useMemo(() => new Map(courses.map((c) => [String(c.course_id), c])), [courses]);
+
+  async function send(e) {
+    e.preventDefault();
+    const text = input.trim();
+    if (!text || loading) return;
+
+    const next = [...messages, { role: 'user', content: text }];
+    setMessages(next);
+    setInput('');
+    setLoading(true);
+
+    const eligible = courses.filter((c) => passes(c, { province, aps, subjects }));
+    const keywords = [...new Set(words(next.filter((m) => m.role === 'user').map((m) => m.content).join(' ')))];
+    const scored = eligible
+      .map((c) => {
+        const hay = searchable(c);
+        return { c, s: keywords.filter((k) => hay.includes(k)).length };
+      })
+      .sort((a, b) => b.s - a.s);
+    const candidates = scored.slice(0, 30).map((x) => x.c);
+    const keywordIds = scored.filter((x) => x.s > 0).slice(0, 5).map((x) => String(x.c.course_id));
+
+    let result = null;
+    if (candidates.length && navigator.onLine !== false) {
+      try {
+        const res = await fetch('/api/find-my-fit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messages: next.slice(-8).map(({ role, content }) => ({ role, content })),
+            courses: candidates.map(compact),
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) result = { content: data.reply, ids: data.ids || [] };
+      } catch (err) {
+        /* fall back to keyword matches below */
+      }
     }
 
-    const scored = passingHardFilters.map((c) => ({ course: c, score: scoreCourse(c) }));
-
-    let best = [];
-    let other = [];
-
-    if (keywords.length > 0) {
-      best = scored.filter((s) => s.score > 0).sort((a, b) => b.score - a.score).map((s) => s.course);
-      other = scored.filter((s) => s.score === 0).map((s) => s.course);
-    } else {
-      best = scored.map((s) => s.course);
-      other = [];
+    if (!result) {
+      if (!candidates.length) {
+        result = { content: "I couldn't find a course on this site that fits your marks and province. Try widening them, or browse all courses.", ids: [] };
+      } else if (keywordIds.length) {
+        result = { content: "I can't reach the assistant right now, so here are matches based on your words.", ids: keywordIds };
+      } else {
+        result = { content: "I can't reach the assistant right now. Tell me a little more about what you enjoy and I'll look again.", ids: [] };
+      }
     }
 
-    setBestMatches(best);
-    setOtherMatches(other);
+    setMessages([...next, { role: 'assistant', content: result.content, ids: result.ids }]);
     setLoading(false);
   }
 
-  function CourseResultCard({ course }) {
-    return (
-      <div style={{ border: '2px solid #111111', borderRadius: '12px', padding: '16px', marginBottom: '12px', background: '#ffffff' }}>
-        <Link to={'/course/' + course.course_id} style={{ textDecoration: 'none' }}>
-          <h3 style={{ margin: '0 0 4px 0', color: '#111111', fontSize: '17px' }}>{course.name}</h3>
-        </Link>
-        <p style={{ margin: '0 0 8px 0', fontSize: '13px', color: '#555555', display: 'flex', alignItems: 'center', gap: '6px' }}>
-          <Building2 size={14} strokeWidth={2} /> {course.institution?.name}
-          <span>&middot;</span>
-          <GraduationCap size={14} strokeWidth={2} /> {course.qualification_type}
-        </p>
-        {course.description && <p style={{ margin: '0 0 8px 0', fontSize: '14px', color: '#333333' }}>{course.description}</p>}
-        <p style={{ margin: 0, fontSize: '12px', color: '#888888', fontStyle: 'italic' }}>
-          This is based only on the information entered on this site.{' '}
-          {course.source_link ? (
-            <a href={course.source_link} target="_blank" rel="noopener noreferrer" style={{ color: '#1a4dbf' }}>
-              Always confirm on the official source <ExternalLink size={11} strokeWidth={2} style={{ display: 'inline', verticalAlign: 'middle' }} />
-            </a>
-          ) : (
-            'Always confirm details directly with the institution.'
-          )}
-        </p>
-      </div>
-    );
+  function reset() {
+    setMessages([GREETING]);
+    setInput('');
   }
 
   return (
-    <div style={{ maxWidth: '760px', margin: '0 auto', padding: '20px' }}>
-      <h1 style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#111111', justifyContent: 'center' }}>
+    <div style={{ maxWidth: '720px', margin: '0 auto', padding: '20px 0' }}>
+      <h1 style={{ display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'center' }}>
         <Compass size={26} strokeWidth={2} /> Find My Fit
       </h1>
-      <p style={{ textAlign: 'center', color: '#111111', marginBottom: '24px' }}>
-        Tell us a bit about yourself, and we'll match you against every course entered on this site — based only on real, admin-verified information, never a guess.
+      <p style={{ color: '#111111', marginBottom: '18px' }}>
+        Chat about what you enjoy. Suggestions come only from courses entered on this site.
       </p>
 
-      <form onSubmit={handleSearch}>
-        <div style={sectionStyle}>
-          <label style={labelStyle}>What are you interested in?</label>
-          <input
-            type="text"
-            value={interests}
-            onChange={(e) => setInterests(e.target.value)}
-            placeholder="e.g. coding, networks, business, engineering, design..."
-            style={inputStyle}
-          />
-          <p style={{ fontSize: '12px', color: '#555555', marginTop: '6px' }}>
-            This searches every course's description, career tags, qualification type, and pathway notes — not just its name.
-          </p>
-        </div>
-
-        <div style={sectionStyle}>
-          <label style={labelStyle}>Which province? (optional)</label>
-          <select value={province} onChange={(e) => setProvince(e.target.value)} style={inputStyle}>
-            {PROVINCES.map((p) => <option key={p} value={p}>{p || 'Any province'}</option>)}
-          </select>
-        </div>
-
-        <div style={sectionStyle}>
-          <label style={labelStyle}>Your overall APS score (optional)</label>
-          <input
-            type="number"
-            min="0"
-            max="49"
-            value={apsScore}
-            onChange={(e) => setApsScore(e.target.value)}
-            placeholder="e.g. 32"
-            style={inputStyle}
-          />
-        </div>
-
-        <div style={sectionStyle}>
+      <details style={{ border: '2px solid #111111', borderRadius: '12px', padding: '10px 14px', marginBottom: '16px', textAlign: 'left' }}>
+        <summary style={{ fontWeight: 700, cursor: 'pointer' }}>Add your marks and province (optional)</summary>
+        <div style={{ marginTop: '14px', display: 'grid', gap: '14px' }}>
+          <div>
+            <label style={labelStyle}>Province</label>
+            <select value={province} onChange={(e) => setProvince(e.target.value)} style={inputStyle}>
+              {PROVINCES.map((p) => <option key={p} value={p}>{p || 'Any province'}</option>)}
+            </select>
+          </div>
+          <div>
+            <label style={labelStyle}>Overall APS score</label>
+            <input type="number" min="0" max="49" value={aps} onChange={(e) => setAps(e.target.value)} placeholder="e.g. 32" style={inputStyle} />
+          </div>
           <SubjectInputs subjects={subjects} onChange={setSubjects} />
         </div>
+      </details>
 
-        <div style={{ textAlign: 'center', marginBottom: '30px' }}>
-          <button type="submit" disabled={loading} className="btn-primary" style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-            <Search size={18} strokeWidth={2} /> {loading ? 'Searching...' : 'Find My Matches'}
-          </button>
-        </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+        {messages.map((m, i) => (
+          <div key={i} style={{ alignSelf: m.role === 'user' ? 'flex-end' : 'flex-start', maxWidth: '92%', textAlign: 'left' }}>
+            <div
+              style={{
+                padding: '10px 14px',
+                borderRadius: '14px',
+                border: '2px solid #111111',
+                background: m.role === 'user' ? '#FFEE00' : '#ffffff',
+                color: '#111111',
+                fontSize: '15px',
+                lineHeight: 1.5,
+              }}
+            >
+              {m.content}
+            </div>
+            {(m.ids || []).map((id) => (byId.get(String(id)) ? <CourseCard key={id} course={byId.get(String(id))} /> : null))}
+          </div>
+        ))}
+        {loading && (
+          <div style={{ alignSelf: 'flex-start', padding: '10px 14px', border: '2px solid #111111', borderRadius: '14px', fontSize: '15px' }}>
+            Thinking...
+          </div>
+        )}
+        <div ref={endRef} />
+      </div>
+
+      {loadError && (
+        <p style={{ fontSize: '13px', color: '#a33' }}>Courses could not be loaded. Check your connection and refresh.</p>
+      )}
+
+      <form onSubmit={send} style={{ display: 'flex', gap: '10px', alignItems: 'flex-end', marginTop: '16px' }}>
+        <textarea
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) send(e);
+          }}
+          placeholder="e.g. I love solving puzzles and I'm curious how apps are made..."
+          rows={2}
+          style={{ ...inputStyle, resize: 'vertical', fontFamily: 'inherit', flex: 1 }}
+        />
+        <button type="submit" disabled={!input.trim() || loading || courses.length === 0} className="btn-primary" aria-label="Send" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '0.7rem 1rem' }}>
+          <Send size={18} strokeWidth={2} />
+        </button>
       </form>
 
-      {searched && !loading && (
-        <div>
-          {bestMatches.length === 0 && otherMatches.length === 0 && (
-            <div style={{ border: '2px solid #111111', borderTop: '6px solid #FFEE00', borderRadius: '14px', padding: '24px', textAlign: 'center' }}>
-              <p style={{ color: '#111111', fontWeight: 700, marginBottom: '8px' }}>
-                We couldn't find a course on this site matching what you entered.
-              </p>
-              <p style={{ color: '#555555', fontSize: '14px', marginBottom: '16px' }}>
-                This doesn't mean nothing exists for you — it just means we don't have it entered yet. Try broadening your search, browsing everything manually, or checking each institution's own website directly.
-              </p>
-              <Link to="/browse" className="btn-primary" style={{ textDecoration: 'none', display: 'inline-block' }}>
-                Browse All Courses
-              </Link>
-            </div>
-          )}
-
-          {bestMatches.length > 0 && (
-            <>
-              <h2 style={{ color: '#111111', fontSize: '20px' }}>
-                {interests.trim() ? 'Best Matches for Your Interests' : 'Courses You May Qualify For'} ({bestMatches.length})
-              </h2>
-              {bestMatches.map((c) => <CourseResultCard key={c.course_id} course={c} />)}
-            </>
-          )}
-
-          {otherMatches.length > 0 && (
-            <>
-              <h2 style={{ color: '#111111', fontSize: '20px', marginTop: '24px' }}>
-                Other Courses You May Qualify For ({otherMatches.length})
-              </h2>
-              <p style={{ fontSize: '13px', color: '#555555', marginBottom: '10px' }}>
-                These meet your marks but didn't match your interest keywords directly.
-              </p>
-              {otherMatches.map((c) => <CourseResultCard key={c.course_id} course={c} />)}
-            </>
-          )}
-        </div>
-      )}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '10px' }}>
+        <p style={{ fontSize: '12px', color: '#555555', textAlign: 'left', margin: 0 }}>
+          Based only on information entered on this site. Always confirm with the institution.
+        </p>
+        <button type="button" onClick={reset} style={{ background: 'none', border: 'none', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '13px', color: '#111111' }}>
+          <RotateCcw size={14} strokeWidth={2} /> Start over
+        </button>
+      </div>
     </div>
   );
 }
