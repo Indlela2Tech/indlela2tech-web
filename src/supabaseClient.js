@@ -74,16 +74,29 @@ async function offlineFirstFetch(input, init) {
     if (offlineResponse) return offlineResponse;
   }
 
+  let timer;
   try {
     const response = await Promise.race([
       fetch(input, init),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Network timeout')), NETWORK_TIMEOUT_MS)),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Network timeout')), NETWORK_TIMEOUT_MS);
+      }),
     ]);
+    clearTimeout(timer);
+
     if (response.ok) {
       response.clone().text().then((body) => idbSet(key, body)).catch(() => {});
+      return response;
+    }
+
+    // Server trouble (for example a paused project): use the saved copy if there is one.
+    if (response.status >= 500) {
+      const fallback = await fromStore();
+      if (fallback) return fallback;
     }
     return response;
   } catch (err) {
+    clearTimeout(timer);
     const fallback = await fromStore();
     if (fallback) return fallback;
     throw err;
