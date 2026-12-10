@@ -1,8 +1,6 @@
 import React, { useState } from "react";
 import { MessageSquareText } from "lucide-react";
 
-const FORM_ENDPOINT = "https://formsubmit.co/ajax/indlela2tech@gmail.com";
-
 const CATEGORIES = [
   "Report inaccurate information",
   "Ask a question",
@@ -30,21 +28,19 @@ export default function FeedbackForm() {
 
     setStatus("sending");
     try {
-      const response = await fetch(FORM_ENDPOINT, {
+      const response = await fetch("/api/contact", {
         method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          _subject: `Indlela2Tech feedback: ${category}`,
-          _template: "table",
-          _captcha: "false",
           category,
           message: trimmedMessage,
-          ...(email.trim() ? { email: email.trim() } : {}),
+          email: email.trim(),
+          website: trap,
         }),
       });
       const result = await response.json().catch(() => ({}));
-      if (!response.ok || result.success === false || result.success === "false") {
-        throw new Error(result.message || "Form service did not accept the message");
+      if (!response.ok || !result.ok) {
+        throw new Error(result.error || "Message was not accepted");
       }
       setStatus("sent");
       setMessage("");
@@ -65,12 +61,12 @@ export default function FeedbackForm() {
         Spotted something wrong? Have a question?
       </h2>
       <p style={{ fontSize: "15px", color: "#111111", marginBottom: "20px", lineHeight: 1.6 }}>
-        Let us know and we'll look into it. Your email is optional — leave it blank if you'd rather stay anonymous.
+        Let us know and we'll look into it. Your email is optional. Leave it blank if you'd rather stay anonymous.
       </p>
 
       {status === "sent" ? (
         <div style={{ border: "2px solid #2f6f4f", background: "#f2faf2", borderRadius: "8px", padding: "16px 18px" }}>
-          <p style={{ margin: 0, fontSize: "15px", color: "#2f6f4f" }}>Thanks — we've received your message.</p>
+          <p style={{ margin: 0, fontSize: "15px", color: "#2f6f4f" }}>Thanks, we've received your message.</p>
         </div>
       ) : (
         <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
@@ -110,7 +106,7 @@ export default function FeedbackForm() {
 
           <input
             type="text"
-            name="_honey"
+            name="website"
             value={trap}
             onChange={(e) => setTrap(e.target.value)}
             tabIndex={-1}
@@ -121,12 +117,12 @@ export default function FeedbackForm() {
 
           {status === "error" && (
             <p style={{ fontSize: "13px", color: "#a33", margin: 0 }}>
-              Something went wrong sending that — please try again.
+              Something went wrong sending that. Please try again.
             </p>
           )}
           {status === "offline" && (
             <p style={{ fontSize: "13px", color: "#a33", margin: 0 }}>
-              You're offline right now — please send this again once you're connected.
+              You're offline right now. Please send this again once you're connected.
             </p>
           )}
 
