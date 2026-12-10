@@ -1,142 +1,270 @@
-const reply = (data, status = 200) =>
-  new Response(JSON.stringify(data), {
-    status,
-    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-  });
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { supabase } from '../supabaseClient';
+import SubjectInputs from './SubjectInputs';
+import { Compass, Send, RotateCcw, Building2, GraduationCap } from 'lucide-react';
 
-const clean = (s, n) => String(s ?? "").replace(/[\r\n|]+/g, " ").slice(0, n);
+const PROVINCES = ['', 'Eastern Cape', 'Free State', 'Gauteng', 'KwaZulu-Natal', 'Limpopo', 'Mpumalanga', 'Northern Cape', 'North West', 'Western Cape'];
+const MATHS_VARIANTS = ['Mathematics', 'Mathematical Literacy', 'Technical Mathematics'];
+const STOP = new Set(['the', 'and', 'for', 'with', 'that', 'this', 'are', 'was', 'but', 'not', 'you', 'have', 'has', 'what', 'how', 'can', 'about', 'like', 'want', 'would', 'into', 'from', 'your', 'they', 'them', 'who', 'why', 'when', 'where', 'will', 'just', 'really', 'something', 'some', 'any', 'all', 'too', 'very', 'also', 'get', 'good', 'lot', 'more', 'much', 'been', 'does', 'did', 'dont', 'enjoy', 'interested', 'curious', 'good']);
 
-function readAnswer(raw) {
-  if (raw && typeof raw === "object") return raw;
+const GREETING = {
+  role: 'assistant',
+  content: "Hi! Tell me about yourself in your own words: what you enjoy, what you're curious about, what you're good at. I'll suggest courses from this site and we can talk it through. Please don't share personal details like your name or phone number.",
+};
 
-  const s = String(raw || "")
-    .trim()
-    .replace(/^```(?:json)?/i, "")
-    .replace(/```$/, "")
-    .trim();
-  if (!s) return null;
+const inputStyle = { width: '100%', boxSizing: 'border-box', padding: '10px 12px', borderRadius: '8px', border: '2px solid #111111', color: '#111111', background: '#ffffff', fontSize: '15px' };
+const labelStyle = { display: 'block', fontSize: '14px', fontWeight: 700, marginBottom: '6px', color: '#111111' };
 
-  try {
-    return JSON.parse(s);
-  } catch {
-    /* keep trying */
-  }
-
-  const block = s.match(/\{[\s\S]*\}/);
-  if (block) {
-    try {
-      return JSON.parse(block[0]);
-    } catch {
-      /* keep trying */
-    }
-  }
-
-  const r = s.match(/"reply"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-  if (r) {
-    let text;
-    try {
-      text = JSON.parse('"' + r[1] + '"');
-    } catch {
-      text = r[1];
-    }
-    const i = s.match(/"ids"\s*:\s*\[([^\]]*)\]/);
-    const ids = i
-      ? i[1]
-          .split(",")
-          .map((x) => x.replace(/["'\s]/g, ""))
-          .filter(Boolean)
-      : [];
-    return { reply: text, ids };
-  }
-
-  if (!s.includes("{")) return { reply: s, ids: [] };
-  return null;
+function words(text) {
+  return (text.toLowerCase().match(/[a-z]+/g) || []).filter((w) => w.length > 2 && !STOP.has(w));
 }
 
-export async function onRequestPost({ request, env }) {
-  if (!env.AI) return reply({ ok: false, error: "AI is not set up yet." }, 500);
+function searchable(c) {
+  return [c.name, c.description, c.qualification_type, c.pathway_note, c.institution?.name, ...(c.career_tags || [])]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+}
 
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return reply({ ok: false, error: "Invalid request." }, 400);
+function passes(course, { province, aps, subjects }) {
+  if (province && course.institution?.province !== province) return false;
+
+  if (aps && course.minimum_aps !== null && course.minimum_aps !== undefined) {
+    if (Number(aps) < course.minimum_aps) return false;
   }
 
-  const messages = (Array.isArray(body.messages) ? body.messages : [])
-    .slice(-8)
-    .map((m) => ({
-      role: m.role === "assistant" ? "assistant" : "user",
-      content: String(m.content || "").slice(0, 600),
-    }))
-    .filter((m) => m.content);
-
-  const courses = (Array.isArray(body.courses) ? body.courses : []).slice(0, 40);
-
-  if (!messages.length || messages[messages.length - 1].role !== "user" || !courses.length) {
-    return reply({ ok: false, error: "Invalid request." }, 400);
+  if (subjects.length > 0 && course.subject_requirement && course.subject_requirement.length > 0) {
+    const meets = (req) => {
+      const s = subjects.find((x) => x.subjectName.toLowerCase() === req.subject_name.toLowerCase());
+      return s && s.percentage >= req.minimum_percentage;
+    };
+    const mathsReqs = course.subject_requirement.filter((r) => MATHS_VARIANTS.includes(r.subject_name));
+    const otherReqs = course.subject_requirement.filter((r) => !MATHS_VARIANTS.includes(r.subject_name));
+    if (!otherReqs.every(meets)) return false;
+    if (mathsReqs.length > 0 && !mathsReqs.some(meets)) return false;
   }
+  return true;
+}
 
-  const allowed = new Set(courses.map((c) => String(c.id)));
-  const list = courses
-    .map((c) =>
-      [c.id, clean(c.n, 90), clean(c.i, 60), clean(c.q, 40), clean(c.d, 140), clean(c.t, 80)]
-        .filter((x) => x !== "")
-        .join(" | ")
-    )
-    .join("\n");
+function compact(c) {
+  return {
+    id: c.course_id,
+    n: c.name,
+    i: c.institution?.name || '',
+    q: c.qualification_type || '',
+    d: (c.description || '').slice(0, 140),
+    t: (c.career_tags || []).join(', ').slice(0, 80),
+  };
+}
 
-  const system = `You are Find My Fit, a friendly guide for South African learners exploring tech and Information Systems study options on the Indlela2Tech website.
+function CourseCard({ course }) {
+  return (
+    <div style={{ border: '2px solid #111111', borderRadius: '12px', padding: '12px 14px', marginTop: '8px', background: '#ffffff', textAlign: 'left' }}>
+      <Link to={'/course/' + course.course_id} style={{ textDecoration: 'none' }}>
+        <h3 style={{ margin: '0 0 4px 0', color: '#111111', fontSize: '16px' }}>{course.name}</h3>
+      </Link>
+      <p style={{ margin: 0, fontSize: '13px', color: '#555555', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+        <Building2 size={14} strokeWidth={2} /> {course.institution?.name}
+        <span>&middot;</span>
+        <GraduationCap size={14} strokeWidth={2} /> {course.qualification_type}
+      </p>
+    </div>
+  );
+}
 
-RULES
-1. Recommend ONLY courses from the list below, by their id numbers. Never invent courses, requirements, fees, dates or institutions.
-2. The list contains NO salary, job-market, ranking or demand data. If the learner asks what pays the most, which course is best, or about jobs and salaries, say plainly that this site does not have salary or job-market data and that they should check official sources and the institution. Never say or imply that any course pays more or is better paid. Then offer to narrow the choices by what they enjoy, and set ids to [].
-3. If the learner asks for something other than choosing a course (for example portfolio project ideas, study tips or what a subject involves), answer it helpfully in plain English. General ideas are fine. Set ids to [] unless you are also recommending courses from the list.
-4. If their interests are unclear, ask ONE simple follow-up question.
-5. Write in sentences only: no lists, no bullet points, no markdown, no asterisks. Keep the reply under 70 words and no more than 4 sentences. Suggest at most 5 courses. If nothing fits, say so honestly.
-6. Never ask for or repeat personal details such as names or phone numbers.
+export default function FindMyFit() {
+  const [courses, setCourses] = useState([]);
+  const [loadError, setLoadError] = useState(false);
+  const [messages, setMessages] = useState([GREETING]);
+  const [input, setInput] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [province, setProvince] = useState('');
+  const [aps, setAps] = useState('');
+  const [subjects, setSubjects] = useState([]);
+  const endRef = useRef(null);
 
-Answer with JSON only, in exactly this shape: {"reply": "your message", "ids": [course ids]}
-
-Courses (id | name | institution | qualification | description | tags):
-${list}`;
-
-  const models = [env.AI_MODEL, "@cf/meta/llama-3.1-8b-instruct-fp8", "@cf/meta/llama-3.2-3b-instruct"].filter(Boolean);
-  const debug = [];
-
-  for (const model of models) {
-    try {
-      const out = await env.AI.run(model, {
-        messages: [{ role: "system", content: system }, ...messages],
-        max_tokens: 600,
-        temperature: 0.3,
+  useEffect(() => {
+    let alive = true;
+    supabase
+      .from('course')
+      .select('*, institution(name, province), subject_requirement(subject_name, minimum_percentage)')
+      .then(({ data, error }) => {
+        if (!alive) return;
+        if (error) setLoadError(true);
+        else setCourses(data || []);
       });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
-      const raw = out?.response ?? out?.choices?.[0]?.message?.content ?? "";
-      const data = readAnswer(raw);
+  useEffect(() => {
+    if (messages.length > 1 && endRef.current) endRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages, loading]);
 
-      const text = data?.reply ? String(data.reply).trim() : "";
-      const ids = (Array.isArray(data?.ids) ? data.ids : [])
-        .map(String)
-        .filter((id) => allowed.has(id))
-        .slice(0, 5);
+  const byId = useMemo(() => new Map(courses.map((c) => [String(c.course_id), c])), [courses]);
 
-      if (!text && !ids.length) {
-        debug.push(model + ": unreadable reply: " + String(typeof raw === "string" ? raw : JSON.stringify(raw)).slice(0, 120));
-        continue;
+  async function send(e) {
+    e.preventDefault();
+    const text = input.trim();
+    if (!text || loading) return;
+
+    const next = [...messages, { role: 'user', content: text }];
+    setMessages(next);
+    setInput('');
+    setLoading(true);
+
+    const eligible = courses.filter((c) => passes(c, { province, aps, subjects }));
+    const keywords = [...new Set(words(next.filter((m) => m.role === 'user').map((m) => m.content).join(' ')))];
+    const scored = eligible
+      .map((c) => {
+        const hay = searchable(c);
+        return { c, s: keywords.filter((k) => hay.includes(k)).length };
+      })
+      .sort((a, b) => b.s - a.s);
+    const candidates = scored.slice(0, 30).map((x) => x.c);
+    const keywordIds = scored.filter((x) => x.s > 0).slice(0, 5).map((x) => String(x.c.course_id));
+
+    let result = null;
+    if (candidates.length && navigator.onLine !== false) {
+      try {
+        const res = await fetch('/api/find-my-fit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messages: next.slice(-8).map(({ role, content }) => ({ role, content })),
+            courses: candidates.map(compact),
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) result = { content: data.reply, ids: data.ids || [] };
+      } catch (err) {
+        /* fall back to keyword matches below */
       }
-
-      return reply({ ok: true, reply: (text || "Here are some courses that might fit.").slice(0, 1200), ids });
-    } catch (e) {
-      const msg = String(e && e.message ? e.message : e).slice(0, 160);
-      console.error("find-my-fit", model, msg);
-      debug.push(model + ": " + msg);
     }
+
+    if (!result) {
+      if (!candidates.length) {
+        result = { content: "I couldn't find a course on this site that fits your marks and province. Try widening them, or browse all courses.", ids: [] };
+      } else if (keywordIds.length) {
+        result = { content: "I can't reach the assistant right now, so here are matches based on your words.", ids: keywordIds };
+      } else {
+        result = { content: "I can't reach the assistant right now. Tell me a little more about what you enjoy and I'll look again.", ids: [] };
+      }
+    }
+
+    setMessages([...next, { role: 'assistant', content: result.content, ids: result.ids }]);
+    setLoading(false);
   }
 
-  return reply({ ok: false, error: "The assistant is unavailable right now.", debug }, 502);
-}
+  function reset() {
+    setMessages([GREETING]);
+    setInput('');
+  }
 
-export async function onRequest() {
-  return reply({ ok: false, error: "Method not allowed." }, 405);
+  return (
+    <div style={{ maxWidth: '720px', margin: '0 auto', padding: '20px 0' }}>
+      <h1 style={{ display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'center' }}>
+        <Compass size={26} strokeWidth={2} /> Find My Fit
+      </h1>
+      <p style={{ color: '#111111', marginBottom: '18px' }}>
+        Chat about what you enjoy. Suggestions come only from courses entered on this site.
+      </p>
+
+      <details style={{ border: '2px solid #111111', borderRadius: '12px', padding: '10px 14px', marginBottom: '16px', textAlign: 'left' }}>
+        <summary style={{ fontWeight: 700, cursor: 'pointer' }}>Add your marks and province (optional)</summary>
+        <div style={{ marginTop: '14px', display: 'grid', gap: '14px' }}>
+          <div>
+            <label style={labelStyle}>Province</label>
+            <select value={province} onChange={(e) => setProvince(e.target.value)} style={inputStyle}>
+              {PROVINCES.map((p) => <option key={p} value={p}>{p || 'Any province'}</option>)}
+            </select>
+          </div>
+          <div>
+            <label style={labelStyle}>Overall APS score</label>
+            <input type="number" min="0" max="49" value={aps} onChange={(e) => setAps(e.target.value)} placeholder="e.g. 32" style={inputStyle} />
+          </div>
+          <SubjectInputs subjects={subjects} onChange={setSubjects} />
+        </div>
+      </details>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+        {messages.map((m, i) => (
+          <div key={i} style={{ alignSelf: m.role === 'user' ? 'flex-end' : 'flex-start', maxWidth: '92%', textAlign: 'left' }}>
+            <div
+              style={{
+                padding: '10px 14px',
+                borderRadius: '14px',
+                border: '2px solid #111111',
+                background: m.role === 'user' ? '#FFEE00' : '#ffffff',
+                color: '#111111',
+                fontSize: '15px',
+                lineHeight: 1.5,
+                overflowWrap: 'anywhere',
+              }}
+            >
+              {m.content}
+            </div>
+            {(m.ids || []).map((id) => (byId.get(String(id)) ? <CourseCard key={id} course={byId.get(String(id))} /> : null))}
+          </div>
+        ))}
+        {loading && (
+          <div style={{ alignSelf: 'flex-start', padding: '10px 14px', border: '2px solid #111111', borderRadius: '14px', fontSize: '15px' }}>
+            Thinking...
+          </div>
+        )}
+        <div ref={endRef} />
+      </div>
+
+      {loadError && (
+        <p style={{ fontSize: '13px', color: '#a33' }}>Courses could not be loaded. Check your connection and refresh.</p>
+      )}
+
+      <form onSubmit={send} style={{ display: 'flex', gap: '12px', alignItems: 'flex-end', marginTop: '16px' }}>
+        <textarea
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) send(e);
+          }}
+          placeholder="e.g. I love solving puzzles and I'm curious how apps are made..."
+          rows={2}
+          style={{ ...inputStyle, resize: 'none', fontFamily: 'inherit', flex: 1, minWidth: 0 }}
+        />
+        <button
+          type="submit"
+          disabled={!input.trim() || loading || courses.length === 0}
+          className="btn-primary"
+          aria-label="Send"
+          style={{
+            flexShrink: 0,
+            width: '48px',
+            height: '48px',
+            padding: 0,
+            marginRight: '6px',
+            marginBottom: '6px',
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Send size={20} strokeWidth={2} />
+        </button>
+      </form>
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', marginTop: '12px', flexWrap: 'wrap' }}>
+        <p style={{ fontSize: '12px', color: '#555555', textAlign: 'left', margin: 0, flex: '1 1 200px' }}>
+          Based only on information entered on this site. Always confirm with the institution.
+        </p>
+        <button
+          type="button"
+          onClick={reset}
+          style={{ flexShrink: 0, whiteSpace: 'nowrap', background: 'none', border: 'none', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '13px', color: '#111111', padding: '4px 0' }}
+        >
+          <RotateCcw size={14} strokeWidth={2} /> Start over
+        </button>
+      </div>
+    </div>
+  );
 }
